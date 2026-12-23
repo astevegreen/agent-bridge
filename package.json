@@ -4,7 +4,7 @@
   "description": "Local-first async MCP bridge between Antigravity and Claude Code for collaborative planning reviews and Markdown plan export",
   "main": "server.cjs",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node server.cjs",

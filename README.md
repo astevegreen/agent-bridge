@@ -61,7 +61,11 @@ All Claude Code sessions in a repo share one inbox, and so do all Antigravity se
 See [docs/agent-workflows.md](docs/agent-workflows.md) for copy-ready instruction snippets you can paste into `CLAUDE.md` and Antigravity rules.
 
 ## Upgrading From 2.x
-`peer_handoff` and `peer_export(mode: "handoff")` were removed in 3.0.0. Old notes stay in the `handoffs` field of `data/room-<name>.json`. Restart open Antigravity and Claude Code sessions to load the new server.
+
+`peer_handoff` and `peer_export(mode: "handoff")` were removed in 3.0.0. Old notes stay in the `handoffs` field of `data/room-<name>.json`.
+
+- **Restart every open Antigravity and Claude Code session.** A 2.x server keeps running until then: its resets still drop unread messages, and it doesn't show the ones a 3.x server carried over.
+- **Rooms opened from a git worktree moved.** 2.x gave each worktree its own room. Nothing is deleted: `peer_status(action: "list_rooms")` shows such a room, and `room: "<name>"` reads it.
 
 ## Environment Variables
 

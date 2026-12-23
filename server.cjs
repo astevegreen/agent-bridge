@@ -70,24 +70,22 @@ function normalizeProjectPath(projectPath) {
   return resolved;
 }
 
-// A linked git worktree has a .git *file* pointing at <main>/.git/worktrees/<name>, whose "commondir" file leads back to
-// <main>/.git. Returns <main> for one, so every worktree of a repo shares its room, and the path itself for anything
-// else: a normal checkout, a submodule (no commondir) or a worktree of a bare repo.
+// A linked git worktree has a .git *file* pointing at <main>/.git/worktrees/<name>. Returns <main> for one, so every
+// worktree of a repo shares its room, and the path itself for anything else: a normal checkout (.git is a folder), a
+// submodule (it points into .git/modules) or a worktree of a repo whose git folder isn't named .git.
 function mainCheckoutOf(checkoutRoot) {
+  let pointer;
   try {
-    const dotGit = path.join(checkoutRoot, '.git');
-    if (!fs.statSync(dotGit).isFile()) return checkoutRoot;
-    const match = fs.readFileSync(dotGit, 'utf-8').match(/^gitdir:\s*(.+?)\s*$/m);
-    if (!match) return checkoutRoot;
-    const gitDir = path.resolve(checkoutRoot, match[1]);
-    const commonDir = path.resolve(
-      gitDir,
-      fs.readFileSync(path.join(gitDir, 'commondir'), 'utf-8').trim()
-    );
-    return path.basename(commonDir) === '.git' ? path.dirname(commonDir) : checkoutRoot;
+    pointer = fs.readFileSync(path.join(checkoutRoot, '.git'), 'utf-8');
   } catch {
     return checkoutRoot;
   }
+  if (!pointer.startsWith('gitdir:')) return checkoutRoot;
+  const worktreesDir = path.dirname(path.resolve(checkoutRoot, pointer.slice('gitdir:'.length).trim()));
+  const gitDir = path.dirname(worktreesDir);
+  return path.basename(worktreesDir) === 'worktrees' && path.basename(gitDir) === '.git'
+    ? path.dirname(gitDir)
+    : checkoutRoot;
 }
 
 function deriveRoomFromProjectPath(projectPath) {
@@ -1010,6 +1008,7 @@ async function handlePeerExchange(args = {}, requestId) {
       to: peerRole,
       stance: effectiveStance,
       full_plan: fullPlan || undefined,
+      downgraded: effectiveStance !== stance || undefined,
       content: message,
       timestamp: nowIso,
     });
@@ -1130,24 +1129,44 @@ function handlePeerInbox(args = {}) {
   }).payload;
 }
 
-// The plan is the newest message that holds one: a "propose", or any message sent with full_plan. Critiques sent after it
-// are not part of it, so the export names them instead of passing one off as the plan.
+// The plan is the newest message that holds one: a "propose", or any message sent with full_plan. An "agreed" that was
+// downgraded to "propose" holds none. Critiques sent after the plan are not part of it, so the export names them instead
+// of passing one off as the plan.
 function pickPlanMessage(state, planSeq) {
   const { messages } = state;
   let plan;
+  let guessed = false;
   if (planSeq != null) {
     plan = messages.find((m) => m.seq === planSeq);
     if (!plan) throw new Error(`No message #${planSeq} in room "${state.room}".`);
   } else {
-    plan = messages.findLast((m) => m.full_plan || m.stance === 'propose') || messages[0];
+    plan = messages.findLast((m) => m.full_plan || (m.stance === 'propose' && !m.downgraded));
+    guessed = !plan;
+    plan ||= messages[0];
   }
   return {
     plan,
+    guessed,
     laterSeqs: messages.filter((m) => m.seq > plan.seq && m.stance !== 'agreed').map((m) => m.seq),
   };
 }
 
-function renderPlanMarkdown(state, mode, { plan, laterSeqs }) {
+function describePlanGaps({ plan, laterSeqs, guessed }) {
+  const notes = [];
+  if (guessed) {
+    notes.push(
+      `This session has no proposal or full_plan message, so the text is only its first message, #${plan.seq}. The plan may be in an earlier session under ${ARCHIVE_DIR}.`
+    );
+  }
+  if (laterSeqs.length > 0) {
+    notes.push(
+      `The plan text is message #${plan.seq}. Later messages are not merged into it: ${laterSeqs.map((n) => '#' + n).join(', ')}. Check them with peer_status(seq=...), then merge what was agreed into the file, or export a different message with plan_seq.`
+    );
+  }
+  return notes.join(' ') || undefined;
+}
+
+function renderPlanMarkdown(state, mode, { plan, laterSeqs, guessed }) {
   const nowIso = new Date().toISOString();
   const topic = state.topic || '(untitled)';
   const lines = [];
@@ -1164,13 +1183,13 @@ function renderPlanMarkdown(state, mode, { plan, laterSeqs }) {
   lines.push(`- **Plan text:** message #${plan.seq} (${plan.from}, ${plan.stance})`);
   if (laterSeqs.length > 0) {
     lines.push(
-      `- **Not merged into this text:** ${laterSeqs.map((n) => `#${n}`).join(', ')}, sent after it`
+      `- **Not merged into this text:** ${laterSeqs.map((n) => '#' + n).join(', ')}, sent after it`
     );
   }
   lines.push(`- **Exported:** ${nowIso}`);
   lines.push('');
   lines.push(
-    state.status === 'converged' && laterSeqs.length === 0
+    state.status === 'converged' && laterSeqs.length === 0 && !guessed
       ? '## Agreed Plan'
       : '## Latest Plan / Revision'
   );
@@ -1260,10 +1279,7 @@ function handlePeerExport(args = {}) {
     bytes: Buffer.byteLength(markdown, 'utf-8'),
     plan_message: { seq: plan.seq, from: plan.from, stance: plan.stance, chars: plan.content.length },
     not_merged_seqs: laterSeqs.length > 0 ? laterSeqs : undefined,
-    note:
-      laterSeqs.length > 0
-        ? `The plan text is message #${plan.seq}. Messages ${laterSeqs.map((n) => `#${n}`).join(', ')} came after it and are not merged into it: check them with peer_status(seq=...), then merge what was agreed into the file, or export a different message with plan_seq.`
-        : undefined,
+    note: describePlanGaps(picked),
     // The file holds it when it was written; repeating it here would only fill the caller's context.
     markdown: shouldWrite ? undefined : markdown,
   };
@@ -2032,7 +2048,7 @@ async function runSelfTest() {
     const resetWake = await waitResetP;
     check(resetWake.status === 'session_reset', 'SessionResetWake', resetWake);
 
-    // 5b. A reset still delivers what the peer had not read (#2 above), once, without calling the new session converged
+    // 5b. A reset still delivers what the peer had not read (#2 above), once
     const carried = handlePeerInbox({ room: testRoom, agent: 'antigravity' });
     check(
       carried.status === 'message_received' &&
@@ -2062,9 +2078,43 @@ async function runSelfTest() {
     const sentNewSession = await send('claude', 'propose', 'Plan T3', { topic: 'T3', new_session: true });
     check(sentNewSession.status === 'sent' && sentNewSession.topic === 'T3', 'NewSessionSends', sentNewSession);
 
-    // 5d. A reset that cannot write its archive changes nothing
+    // 5d. An archived "agreed" (#2) survives two resets, is delivered once, neither converges the new session nor hides
+    // its #1, and old handoff notes stay in the file
+    handlePeerInbox({ room: testRoom, agent: 'antigravity' });
+    await send('antigravity', 'agreed', 'Agreed on T3');
+    mutateRoomSync(testRoom, (s) => {
+      s.handoffs = [{ task: 'Note from 2.x' }];
+      return {};
+    });
+    handlePeerStatus({ room: testRoom, action: 'reset' });
+    const secondReset = handlePeerStatus({ room: testRoom, action: 'reset' });
+    const archivedAgreed = handlePeerInbox({ room: testRoom, agent: 'claude' });
+    const afterArchived = await send('antigravity', 'agreed', 'Nothing here to agree to');
+    const firstOfNew = handlePeerInbox({ room: testRoom, agent: 'claude' });
+    check(
+      secondReset.unread_carried_over?.claude === 1 &&
+        archivedAgreed.status === 'message_received' &&
+        archivedAgreed.peer_message?.seq === 2 &&
+        archivedAgreed.peer_message.content === 'Agreed on T3' &&
+        afterArchived.sent_seq === 1 &&
+        firstOfNew.peer_message?.content === 'Nothing here to agree to' &&
+        firstOfNew.earlier_unread === undefined &&
+        readRoomStateRawSync(stateFile, testRoom).handoffs?.length === 1,
+      'ArchivedAgreedAcrossResets',
+      { secondReset, archivedAgreed, afterArchived, firstOfNew }
+    );
+
+    // 5e. That downgraded "agreed" is not a plan, and the export says there is none
+    const expNoPlan = handlePeerExport({ room: testRoom, write: false });
+    check(
+      /no proposal or full_plan/.test(expNoPlan.note) && !expNoPlan.markdown.includes('## Agreed Plan'),
+      'ExportWithoutPlan',
+      expNoPlan
+    );
+
+    // 5f. A reset that cannot write its archive changes nothing
     const beforeFailedReset = fs.readFileSync(stateFile, 'utf-8');
-    const blockedArchive = path.join(ARCHIVE_DIR, `${testRoom}-${sentNewSession.session_id}.json`);
+    const blockedArchive = path.join(ARCHIVE_DIR, `${testRoom}-${afterArchived.session_id}.json`);
     fs.mkdirSync(blockedArchive);
     let resetRefused = false;
     try {
@@ -2190,14 +2240,11 @@ async function runSelfTest() {
 
     // A linked worktree shares the main repo's room, with an absolute or a relative gitdir; a submodule keeps its own
     const worktreeDir = path.join(tempProjectDir, '.claude', 'worktrees', 'wt');
-    const worktreeGitDir = path.join(tempProjectDir, '.git', 'worktrees', 'wt');
+    const worktreeGitDir = path.join(tempProjectDir, '.git', 'worktrees', 'wt').replaceAll('\\', '/');
     const submoduleDir = path.join(tempProjectDir, 'vendor', 'sub');
     fs.mkdirSync(worktreeDir, { recursive: true });
-    fs.mkdirSync(worktreeGitDir, { recursive: true });
     fs.mkdirSync(submoduleDir, { recursive: true });
-    fs.mkdirSync(path.join(tempProjectDir, '.git', 'modules', 'sub'), { recursive: true });
-    fs.writeFileSync(path.join(worktreeGitDir, 'commondir'), '../..\n');
-    fs.writeFileSync(path.join(worktreeDir, '.git'), `gitdir: ${worktreeGitDir.replace(/\\/g, '/')}\n`);
+    fs.writeFileSync(path.join(worktreeDir, '.git'), `gitdir: ${worktreeGitDir}\n`);
     const roomFromWorktree = deriveRoomFromProjectPath(worktreeDir);
     fs.writeFileSync(path.join(worktreeDir, '.git'), 'gitdir: ../../../.git/worktrees/wt\n');
     const roomFromRelativeWorktree = deriveRoomFromProjectPath(worktreeDir);
