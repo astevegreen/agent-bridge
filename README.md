@@ -1,19 +1,19 @@
 # agent-bridge
 
-Local-first MCP bridge between **Antigravity** and **Claude Code** for low-friction collaborative planning reviews, Markdown plan exports, and lightweight development task handoffs—with opt-in live ping-pong debate mode.
+Local-first MCP bridge between **Antigravity** and **Claude Code** for low-friction collaborative planning reviews and Markdown plan exports, with an opt-in live ping-pong debate mode.
 
 > Based on [`subamanis/agent-bridge`](https://github.com/subamanis/agent-bridge) (MIT License, Copyright (c) 2026 Petros Papatheodorou).
 
 ## Why This Exists
 
-When planning a project or feature, having both Antigravity and Claude Code review and critique each other's architecture produces a stronger build plan—without requiring complex synchronous multi-agent orchestration. Once implementation begins, you can alternate between Antigravity and Claude Code on individual tasks while keeping clean handoff context.
+When planning a project or feature, having both Antigravity and Claude Code review and critique each other's architecture produces a stronger build plan—without requiring complex synchronous multi-agent orchestration.
 
 ## Key Features
 
 - **Async-First Mailbox (`peer_exchange` + `peer_inbox`)**: `peer_exchange` defaults to `wait_for_reply: false` so messages queue immediately without blocking your chat turn. Switch to the other harness whenever you're ready and call `peer_inbox()` to read unread proposals or critiques.
-- **Project-Scoped Rooms (`project_path`)**: Pass your workspace path to automatically walk up to the nearest `.git` root and derive a deterministic room ID (`<repo-slug>-<hash6>`). Both harnesses land in the exact same room even if one passes a subdirectory, while state stays neatly in the central `data/` directory.
-- **On-Demand Markdown Export (`peer_export`)**: Export the agreed plan (`mode: "plan"`), the full plan + critique transcript (`mode: "full"`), or the latest dev handoff (`mode: "handoff"`) directly to `<project_path>/PLAN.md`, `docs/plans/<topic>.md`, or `HANDOFF.md` (with atomic writes and `.md`/`.markdown` safety guardrails).
-- **Task Handoff Notes (`peer_handoff`)**: Record structured implementation handoffs (`task`, `completed`, `files_touched`, `next_steps`, `blockers`, `notes`) stored separately from the planning transcript so resetting a planning session never wipes active dev handoffs.
+- **Project-Scoped Rooms (`project_path`)**: Pass your workspace path to automatically walk up to the nearest `.git` root and derive a deterministic room ID (`<repo-slug>-<hash6>`). Both harnesses land in the exact same room even if one passes a subdirectory or a git worktree of the repo, while state stays neatly in the central `data/` directory.
+- **On-Demand Markdown Export (`peer_export`)**: Export the plan (`mode: "plan"`) or the plan + critique transcript (`mode: "full"`) to `<project_path>/PLAN.md` or any `.md` path. The plan is the newest `propose`, or the newest message sent with `full_plan: true`; critiques sent after it are named in the result, so nothing passes for merged that isn't. An existing file is replaced only with `overwrite: true`.
+- **No Silent Loss**: A new session never hides unread messages. Yours are shown before you send, the peer's are delivered on its next read, and a reset stops if the old session can't be archived.
 - **Opt-In Live Debate (`wait_for_reply: true` / `peer_wait`)**: Need a live back-and-forth ping-pong debate? Pass `wait_for_reply: true` to `peer_exchange` or call `peer_wait()`—including heartbeat renewals, unread-inbox guards, wrong-turn protection, and standby background listener support.
 - **Zero Dependencies**: Pure Node.js (`server.cjs`, `setup.cjs`), cross-platform (Windows & Linux/macOS).
 
@@ -32,7 +32,7 @@ Other CLI commands:
 node server.cjs --selftest              # Run full automated test suite
 node server.cjs --rooms                 # List all active project rooms
 node server.cjs --status --project .    # Inspect room state for a repo
-node server.cjs --reset --project .     # Archive & reset planning messages (preserves handoffs)
+node server.cjs --reset --project .     # Archive & reset planning messages (unread ones are still delivered)
 node setup.cjs --uninstall              # Remove from Antigravity & Claude Code configs
 ```
 
@@ -42,26 +42,26 @@ All tools accept optional `project_path` (recommended) or explicit `room` to sco
 
 | Tool | Purpose |
 | :--- | :--- |
-| `peer_exchange` | Send a `propose`, `critique`, or `agreed` message. Non-blocking by default (`wait_for_reply: false`); pass `wait_for_reply: true` for live debate. |
+| `peer_exchange` | Send a `propose`, `critique`, or `agreed` message. Non-blocking by default (`wait_for_reply: false`); pass `wait_for_reply: true` for live debate, and `full_plan: true` when the message holds the whole merged plan. |
 | `peer_inbox` | Instantly check and consume unread peer messages without blocking. |
-| `peer_export` | Render and write Markdown (`mode: "plan" \| "full" \| "handoff"`) to `PLAN.md`, `HANDOFF.md`, or a custom `.md` path. |
-| `peer_handoff` | `post`, `latest`, `history`, or `clear` structured dev task handoff notes between Antigravity and Claude Code. |
+| `peer_export` | Write Markdown (`mode: "plan" \| "full"`) to `PLAN.md` or a custom `.md` path and return the path. `plan_seq` picks another message, `overwrite: true` replaces a file, `write: false` returns the text instead. |
 | `peer_wait` | Opt-in blocking wait for live ping-pong debates (with `timeout_sec` and `standby` support). |
-| `peer_status` | Inspect room state/transcript (`status`), list all rooms (`list_rooms`), or archive & reset planning messages (`reset`). |
+| `peer_status` | See the last few messages (`status`, with `tail` for more or `seq` for one in full), list all rooms (`list_rooms`), or archive & reset planning messages (`reset`). |
 
-## Typical Workflows
+## Typical Workflow
 
-### 1. Async Planning Review (Default)
 1. In **Antigravity**: *"Draft a build plan for this repo and send it to Claude via `peer_exchange` with `project_path`."*
 2. In **Claude Code**: *"Check `peer_inbox` for this repo, critique the plan against the codebase, and reply via `peer_exchange`."*
-3. Repeat until one agent sends `stance: "agreed"`.
-4. Run `peer_export(mode: "plan")` (or `mode: "full"`) to write `PLAN.md` into the repo.
+3. If critiques changed the plan, have one agent send the whole merged plan with `full_plan: true`.
+4. Repeat until one agent sends `stance: "agreed"`.
+5. Run `peer_export(mode: "plan")` (or `mode: "full"`) to write the plan into the repo.
 
-### 2. Alternating Harnesses During Implementation
-1. When finishing a task in **Claude Code**: *"Leave a `peer_handoff` note summarizing what we built and what's next."*
-2. When picking up in **Antigravity**: *"Check `peer_handoff(action: "latest")` for this repo and continue with the next step."*
+All Claude Code sessions in a repo share one inbox, and so do all Antigravity sessions: the first to read a message takes it. Use one session of each per repo for planning.
 
 See [docs/agent-workflows.md](docs/agent-workflows.md) for copy-ready instruction snippets you can paste into `CLAUDE.md` and Antigravity rules.
+
+## Upgrading From 2.x
+`peer_handoff` and `peer_export(mode: "handoff")` were removed in 3.0.0. Old notes stay in the `handoffs` field of `data/room-<name>.json`. Restart open Antigravity and Claude Code sessions to load the new server.
 
 ## Environment Variables
 

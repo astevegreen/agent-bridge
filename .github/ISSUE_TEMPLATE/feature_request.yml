@@ -1,5 +1,5 @@
 name: Feature Request
-description: Suggest an improvement to planning reviews, exports, or handoffs
+description: Suggest an improvement to planning reviews or exports
 labels: ["enhancement"]
 body:
   - type: textarea
