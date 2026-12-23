@@ -6,13 +6,16 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const SERVER_NAME = 'agent-bridge';
-const SERVER_VERSION = '2.0.0';
+const SERVER_VERSION = '3.0.0';
 const DEFAULT_ROOM = 'default';
 const DEFAULT_WAIT_SEC = 45;
 const MAX_WAIT_SEC = 120;
 const POLL_INTERVAL_MS = 180;
 const HEARTBEAT_UPDATE_MS = 4000;
 const LOCK_STALE_MS = 3000;
+const DEFAULT_STATUS_TAIL = 3;
+const MAX_STATUS_TAIL = 50;
+const STATUS_PREVIEW_CHARS = 1200;
 
 const DATA_DIR = process.env.AGENT_BRIDGE_DATA_DIR
   ? path.resolve(process.env.AGENT_BRIDGE_DATA_DIR)
@@ -67,8 +70,27 @@ function normalizeProjectPath(projectPath) {
   return resolved;
 }
 
+// A linked git worktree has a .git *file* pointing at <main>/.git/worktrees/<name>. Returns <main> for one, so every
+// worktree of a repo shares its room, and the path itself for anything else: a normal checkout (.git is a folder), a
+// submodule (it points into .git/modules) or a worktree of a repo whose git folder isn't named .git.
+function mainCheckoutOf(checkoutRoot) {
+  let pointer;
+  try {
+    pointer = fs.readFileSync(path.join(checkoutRoot, '.git'), 'utf-8');
+  } catch {
+    return checkoutRoot;
+  }
+  if (!pointer.startsWith('gitdir:')) return checkoutRoot;
+  const worktreesDir = path.dirname(path.resolve(checkoutRoot, pointer.slice('gitdir:'.length).trim()));
+  const gitDir = path.dirname(worktreesDir);
+  return path.basename(worktreesDir) === 'worktrees' && path.basename(gitDir) === '.git'
+    ? path.dirname(gitDir)
+    : checkoutRoot;
+}
+
 function deriveRoomFromProjectPath(projectPath) {
-  const canonical = normalizeProjectPath(projectPath);
+  const checkoutRoot = normalizeProjectPath(projectPath);
+  const canonical = checkoutRoot && mainCheckoutOf(checkoutRoot);
   if (!canonical) return DEFAULT_ROOM;
   const hashKey =
     process.platform === 'win32' ? canonical.toLowerCase().replace(/\\/g, '/') : canonical;
@@ -151,7 +173,10 @@ function resolveContext(args = {}) {
     selfRole,
     peerRole: oppositeRole(selfRole),
     room,
+    // Where a relative or default export goes: the checkout the caller is in, which may be a worktree.
     projectPath,
+    // What the room remembers: the main checkout, which outlives any worktree.
+    repoPath: projectPath ? mainCheckoutOf(projectPath) : null,
   };
 }
 
@@ -346,7 +371,7 @@ function isFreshWaitingPresence(
 }
 
 const STANDBY_LISTENER_HINT =
-  'You can now export the agreed plan with peer_export() or switch to implementation and leave task handoffs with peer_handoff().';
+  'You can now export the agreed plan with peer_export().';
 
 function buildConvergedPayload(state, selfRole, peerRole, seq, instruction) {
   return {
@@ -412,7 +437,8 @@ function createFreshRoomState(room, projectPath = null) {
     updatedMs: nowMs,
     seq: 0,
     messages: [],
-    handoffs: [],
+    // Messages a role had not read when their session was archived; its next read delivers them.
+    missed: { antigravity: [], claude: [] },
     cursors: { antigravity: 0, claude: 0 },
     presence: {
       antigravity: { state: 'idle', sinceMs: nowMs, updatedMs: nowMs, detail: 'Idle' },
@@ -428,7 +454,7 @@ function readRoomStateRawSync(stateFile, room) {
       return createFreshRoomState(room);
     }
     parsed.projectPath ||= null;
-    parsed.handoffs = Array.isArray(parsed.handoffs) ? parsed.handoffs : [];
+    parsed.missed ||= {};
     parsed.cursors ||= { antigravity: 0, claude: 0 };
     parsed.presence ||= {};
     return parsed;
@@ -447,25 +473,37 @@ function readRoomStateRawSync(stateFile, room) {
   }
 }
 
+// Throws when the archive can't be written: the caller must then leave the room as it is, since its file holds the only
+// copy of the discussion.
 function archiveRoomStateSync(state) {
   if (state.messages.length === 0) return null;
-  ensureDirs();
   const archiveFile = path.join(ARCHIVE_DIR, `${state.room}-${state.sessionId}.json`);
   try {
-    fs.writeFileSync(archiveFile, JSON.stringify(state, null, 2), 'utf-8');
+    ensureDirs();
+    writeJsonAtomic(archiveFile, state);
     return archiveFile;
-  } catch {
-    return null;
+  } catch (err) {
+    throw new Error(
+      `Could not archive room "${state.room}" to ${archiveFile} (${err.message}). Nothing was changed: the room keeps its messages, and any new message was NOT sent.`
+    );
   }
 }
 
 function resetRoomStateInPlace(state, room) {
   const archivedPath = archiveRoomStateSync(state);
   const prevPresence = state.presence;
-  const prevHandoffs = Array.isArray(state.handoffs) ? state.handoffs : [];
   const prevProjectPath = state.projectPath || null;
   const fresh = createFreshRoomState(room, prevProjectPath);
-  fresh.handoffs = prevHandoffs;
+  for (const role of ['antigravity', 'claude']) {
+    fresh.missed[role] = [
+      ...getMissedMessages(state, role),
+      ...getUnreadPeerMessages(state, role).map((m) => ({
+        ...m,
+        previous_session_id: state.sessionId,
+        previous_topic: state.topic || '(untitled)',
+      })),
+    ];
+  }
   for (const role of ['antigravity', 'claude']) {
     const p = prevPresence[role];
     if (
@@ -521,6 +559,15 @@ function getUnreadPeerMessages(state, selfRole) {
   return state.messages.filter((m) => m.from === peerRole && m.seq > cursor);
 }
 
+function getMissedMessages(state, selfRole) {
+  const missed = state.missed?.[selfRole];
+  return Array.isArray(missed) ? missed : [];
+}
+
+function countUnread(state, selfRole) {
+  return getMissedMessages(state, selfRole).length + getUnreadPeerMessages(state, selfRole).length;
+}
+
 function formatPresenceSummary(presenceObj) {
   if (!presenceObj) return 'unknown';
   const ageSec = Math.max(0, Math.round((Date.now() - (presenceObj.updatedMs || 0)) / 1000));
@@ -528,26 +575,33 @@ function formatPresenceSummary(presenceObj) {
 }
 
 function consumeUnreadPeerMessages(state, selfRole, eventType = 'message_received', note) {
-  const unread = getUnreadPeerMessages(state, selfRole);
+  const current = getUnreadPeerMessages(state, selfRole);
+  const missed = getMissedMessages(state, selfRole);
+  const unread = [...missed, ...current];
   if (unread.length === 0) return null;
 
   const peerRole = oppositeRole(selfRole);
   const latest = unread[unread.length - 1];
   const latestSeq = latest.seq;
   const nowMs = Date.now();
-  const isConverged = state.status === 'converged' || latest.stance === 'agreed';
+  // Messages from an archived session say nothing about whether the current one has converged.
+  const isConverged =
+    current.length > 0 && (state.status === 'converged' || latest.stance === 'agreed');
   const unreadFirst = eventType === 'unread_inbox_first';
-  state.cursors[selfRole] = latestSeq;
+  if (current.length > 0) state.cursors[selfRole] = latestSeq;
+  if (missed.length > 0) state.missed[selfRole] = [];
 
   setPresence(
     state,
     selfRole,
-    isConverged ? 'idle' : 'working',
+    isConverged || current.length === 0 ? 'idle' : 'working',
     isConverged
       ? `Converged at #${latestSeq}`
-      : unreadFirst
-        ? `Read unread #${latestSeq} from ${peerRole} before sending`
-        : `Received #${latestSeq} from ${peerRole}, working on reply`,
+      : current.length === 0
+        ? 'Read messages from an archived session'
+        : unreadFirst
+          ? `Read unread #${latestSeq} from ${peerRole} before sending`
+          : `Received #${latestSeq} from ${peerRole}, working on reply`,
     nowMs
   );
 
@@ -577,6 +631,15 @@ function consumeUnreadPeerMessages(state, selfRole, eventType = 'message_receive
       `3) Reply via peer_exchange with stance: "critique" if you have ANY remaining objections or improvements, ` +
       `or stance: "agreed" ONLY if you agree 100% with zero further changes.`;
   }
+  if (missed.length > 0) {
+    instruction =
+      `${missed.length} of these messages came from an earlier session that was archived before you read it: those marked previous_session_id. ` +
+      `Tell the user what they said. ` +
+      (current.length > 0
+        ? instruction
+        : `The current session has no unread messages, so nothing is waiting for your reply unless the user wants to take the old topic up again.` +
+          (unreadFirst ? ` Your outgoing message was NOT sent: call peer_exchange again to send it.` : ''));
+  }
 
   return {
     status: unreadFirst ? 'unread_inbox_first' : isConverged ? 'converged' : eventType,
@@ -592,9 +655,11 @@ function consumeUnreadPeerMessages(state, selfRole, eventType = 'message_receive
       from: latest.from,
       stance: latest.stance,
       timestamp: latest.timestamp,
+      previous_session_id: latest.previous_session_id,
+      previous_topic: latest.previous_topic,
       content: latest.content,
     },
-    all_unread_delivered: unread.length > 1 ? unread : undefined,
+    earlier_unread: unread.length > 1 ? unread.slice(0, -1) : undefined,
     note: note || undefined,
     instruction,
   };
@@ -861,7 +926,7 @@ async function waitForPeerTurn({
 }
 
 async function handlePeerExchange(args = {}, requestId) {
-  const { selfRole, peerRole, room, projectPath } = resolveContext(args);
+  const { selfRole, peerRole, room, repoPath } = resolveContext(args);
   const message = String(args.message || '').trim();
   if (!message) {
     throw new Error('Parameter "message" is required and cannot be empty.');
@@ -875,6 +940,7 @@ async function handlePeerExchange(args = {}, requestId) {
   const waitForReply = args.wait_for_reply === true;
   const timeoutSec = normalizeTimeoutSec(args.timeout_sec);
   const explicitNewSession = Boolean(args.new_session);
+  const fullPlan = args.full_plan === true;
   const trimmedTopic = String(args.topic || '').trim();
 
   cancelActiveWait(room, selfRole);
@@ -883,16 +949,17 @@ async function handlePeerExchange(args = {}, requestId) {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const hasNewTopic = Boolean(trimmedTopic && state.topic && trimmedTopic !== state.topic);
-    if (projectPath && !state.projectPath) {
-      state.projectPath = projectPath;
+    if (repoPath && !state.projectPath) {
+      state.projectPath = repoPath;
+    }
+
+    // Also before a new session, which would archive the unread messages.
+    const unreadPayload = consumeUnreadPeerMessages(state, selfRole, 'unread_inbox_first');
+    if (unreadPayload) {
+      return { payload: unreadPayload };
     }
 
     if (!explicitNewSession) {
-      const unreadPayload = consumeUnreadPeerMessages(state, selfRole, 'unread_inbox_first');
-      if (unreadPayload) {
-        return { payload: unreadPayload };
-      }
-
       if (state.status === 'converged' && stance === 'agreed' && !hasNewTopic) {
         const wasIdle = state.presence[selfRole]?.state === 'idle';
         if (!wasIdle) setPresence(state, selfRole, 'idle', `Agreed at #${state.seq}`, nowMs);
@@ -915,7 +982,7 @@ async function handlePeerExchange(args = {}, requestId) {
       (state.status === 'converged' && (stance === 'propose' || hasNewTopic))
     ) {
       resetRoomStateInPlace(state, room);
-      if (projectPath) state.projectPath = projectPath;
+      if (repoPath) state.projectPath = repoPath;
     }
 
     if (trimmedTopic && (stance === 'propose' || !state.topic)) {
@@ -940,6 +1007,8 @@ async function handlePeerExchange(args = {}, requestId) {
       from: selfRole,
       to: peerRole,
       stance: effectiveStance,
+      full_plan: fullPlan || undefined,
+      downgraded: effectiveStance !== stance || undefined,
       content: message,
       timestamp: nowIso,
     });
@@ -1022,20 +1091,18 @@ async function handlePeerExchange(args = {}, requestId) {
 }
 
 function handlePeerInbox(args = {}) {
-  const { selfRole, peerRole, room, projectPath } = resolveContext(args);
+  const { selfRole, peerRole, room, repoPath } = resolveContext(args);
 
   return mutateRoomSync(room, (state) => {
     let projectPathUpdated = false;
-    if (projectPath && !state.projectPath) {
-      state.projectPath = projectPath;
+    if (repoPath && !state.projectPath) {
+      state.projectPath = repoPath;
       projectPathUpdated = true;
     }
 
     const unreadPayload = consumeUnreadPeerMessages(state, selfRole, 'message_received');
-    const latestHandoff = state.handoffs.length > 0 ? state.handoffs[state.handoffs.length - 1] : null;
     if (unreadPayload) {
       if (state.projectPath) unreadPayload.project_path = state.projectPath;
-      if (latestHandoff) unreadPayload.latest_handoff = latestHandoff;
       return { payload: unreadPayload };
     }
 
@@ -1053,178 +1120,58 @@ function handlePeerInbox(args = {}) {
         seq: state.seq,
         unread_for_self: 0,
         peer_presence: formatPresenceSummary(state.presence[peerRole]),
-        latest_handoff: latestHandoff,
         instruction:
           state.seq === 0
             ? `No messages in room "${state.room}" yet. Post an initial plan with peer_exchange(stance="propose").`
-            : `No unread messages from ${peerRole} in room "${state.room}" (latest #${state.seq}, status: "${state.status}"). Use peer_status() to read full history or peer_handoff(action="latest") for dev handoff notes.`,
+            : `No unread messages from ${peerRole} in room "${state.room}" (latest #${state.seq}, status: "${state.status}"). Use peer_status() to see recent messages.`,
       },
     };
   }).payload;
 }
 
-function normalizeStringList(val) {
-  if (val == null) return [];
-  if (Array.isArray(val)) {
-    return val.map((item) => String(item || '').trim()).filter(Boolean);
+// The plan is the newest message that holds one: a "propose", or any message sent with full_plan. An "agreed" that was
+// downgraded to "propose" holds none. Critiques sent after the plan are not part of it, so the export names them instead
+// of passing one off as the plan.
+function pickPlanMessage(state, planSeq) {
+  const { messages } = state;
+  let plan;
+  let guessed = false;
+  if (planSeq != null) {
+    plan = messages.find((m) => m.seq === planSeq);
+    if (!plan) throw new Error(`No message #${planSeq} in room "${state.room}".`);
+  } else {
+    plan = messages.findLast((m) => m.full_plan || (m.stance === 'propose' && !m.downgraded));
+    guessed = !plan;
+    plan ||= messages[0];
   }
-  const s = String(val).trim();
-  if (!s) return [];
-  return s
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^[-*]\s+/, '').trim())
-    .filter(Boolean);
-}
-
-function handlePeerHandoff(args = {}) {
-  const { selfRole, peerRole, room, projectPath } = resolveContext(args);
-  const action = String(args.action || 'latest').trim().toLowerCase();
-
-  if (action === 'post') {
-    const task = String(args.task || '').trim();
-    if (!task) {
-      throw new Error('Parameter "task" is required when action="post".');
-    }
-    const completed = normalizeStringList(args.completed);
-    const filesTouched = normalizeStringList(args.files_touched);
-    const nextSteps = normalizeStringList(args.next_steps);
-    const blockers = normalizeStringList(args.blockers);
-    const notes = String(args.notes || '').trim();
-
-    return mutateRoomSync(room, (state) => {
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      if (projectPath && !state.projectPath) {
-        state.projectPath = projectPath;
-      }
-      const entry = {
-        id: `ho-${nowMs}-${crypto.randomBytes(2).toString('hex')}`,
-        seq: state.handoffs.length + 1,
-        from: selfRole,
-        to: peerRole,
-        timestamp: nowIso,
-        task,
-        completed,
-        files_touched: filesTouched,
-        next_steps: nextSteps,
-        blockers,
-        notes: notes || undefined,
-      };
-      state.handoffs.push(entry);
-      state.updatedMs = nowMs;
-      state.updatedAt = nowIso;
-      return {
-        payload: {
-          status: 'handoff_posted',
-          room: state.room,
-          project_path: state.projectPath || undefined,
-          total_handoffs: state.handoffs.length,
-          handoff: entry,
-          instruction: `Handoff #${entry.seq} recorded for ${peerRole} in room "${state.room}". When switching to ${peerRole}, call peer_handoff(action="latest") to pick up immediately.`,
-        },
-      };
-    }).payload;
-  }
-
-  if (action === 'clear') {
-    return mutateRoomSync(room, (state) => {
-      const clearedCount = state.handoffs.length;
-      state.handoffs = [];
-      const nowMs = Date.now();
-      state.updatedMs = nowMs;
-      state.updatedAt = new Date(nowMs).toISOString();
-      return {
-        payload: {
-          status: 'handoffs_cleared',
-          room: state.room,
-          project_path: state.projectPath || undefined,
-          cleared_count: clearedCount,
-        },
-      };
-    }).payload;
-  }
-
-  const state = readRoomStateRawSync(getRoomPaths(room).stateFile, room);
-  const resolvedProject = state.projectPath || projectPath || undefined;
-
-  if (action === 'history') {
-    const limit = Math.min(50, Math.max(1, Number.isFinite(args.limit) ? Math.round(args.limit) : 10));
-    const items = state.handoffs.slice(-limit).reverse();
-    return {
-      status: 'ok',
-      room: state.room,
-      project_path: resolvedProject,
-      total_handoffs: state.handoffs.length,
-      handoffs: items,
-    };
-  }
-
-  const latest = state.handoffs.length > 0 ? state.handoffs[state.handoffs.length - 1] : null;
   return {
-    status: 'ok',
-    room: state.room,
-    project_path: resolvedProject,
-    total_handoffs: state.handoffs.length,
-    handoff: latest,
+    plan,
+    guessed,
+    laterSeqs: messages.filter((m) => m.seq > plan.seq && m.stance !== 'agreed').map((m) => m.seq),
   };
 }
 
-function renderPlanMarkdown(state, mode) {
+function describePlanGaps({ plan, laterSeqs, guessed }) {
+  const notes = [];
+  if (guessed) {
+    notes.push(
+      `This session has no proposal or full_plan message, so the text is only its first message, #${plan.seq}. The plan may be in an earlier session under ${ARCHIVE_DIR}.`
+    );
+  }
+  if (laterSeqs.length > 0) {
+    notes.push(
+      `The plan text is message #${plan.seq}. Later messages are not merged into it: ${laterSeqs.map((n) => '#' + n).join(', ')}. Check them with peer_status(seq=...), then merge what was agreed into the file, or export a different message with plan_seq.`
+    );
+  }
+  return notes.join(' ') || undefined;
+}
+
+function renderPlanMarkdown(state, mode, { plan, laterSeqs, guessed }) {
   const nowIso = new Date().toISOString();
   const topic = state.topic || '(untitled)';
   const lines = [];
 
-  if (mode === 'handoff') {
-    const latest = state.handoffs.length > 0 ? state.handoffs[state.handoffs.length - 1] : null;
-    if (!latest) {
-      throw new Error(`No handoff notes found in room "${state.room}".`);
-    }
-    lines.push(`# Task Handoff: ${latest.task}`);
-    lines.push('');
-    lines.push(`- **Room:** \`${state.room}\``);
-    if (state.projectPath) lines.push(`- **Project:** \`${state.projectPath}\``);
-    lines.push(`- **From:** ${latest.from} → **To:** ${latest.to}`);
-    lines.push(`- **Recorded:** ${latest.timestamp}`);
-    lines.push(`- **Exported:** ${nowIso}`);
-    lines.push('');
-    if (latest.completed?.length) {
-      lines.push('## Completed');
-      for (const item of latest.completed) lines.push(`- ${item}`);
-      lines.push('');
-    }
-    if (latest.files_touched?.length) {
-      lines.push('## Files Touched');
-      for (const f of latest.files_touched) lines.push(`- \`${f}\``);
-      lines.push('');
-    }
-    if (latest.next_steps?.length) {
-      lines.push('## Next Steps');
-      for (const item of latest.next_steps) lines.push(`- ${item}`);
-      lines.push('');
-    }
-    if (latest.blockers?.length) {
-      lines.push('## Blockers / Open Questions');
-      for (const item of latest.blockers) lines.push(`- ${item}`);
-      lines.push('');
-    }
-    if (latest.notes) {
-      lines.push('## Notes');
-      lines.push(latest.notes);
-      lines.push('');
-    }
-    return lines.join('\n').trimEnd() + '\n';
-  }
-
-  if (state.messages.length === 0) {
-    throw new Error(`No planning messages found in room "${state.room}" to export.`);
-  }
-
   const lastMsg = state.messages[state.messages.length - 1];
-  const nonAgreedMsgs = state.messages.filter((m) => m.stance !== 'agreed');
-  const primaryPlanMsg =
-    state.status === 'converged' && nonAgreedMsgs.length > 0
-      ? nonAgreedMsgs[nonAgreedMsgs.length - 1]
-      : lastMsg;
 
   lines.push(`# ${topic}`);
   lines.push('');
@@ -1233,14 +1180,24 @@ function renderPlanMarkdown(state, mode) {
   if (state.projectPath) lines.push(`- **Project:** \`${state.projectPath}\``);
   lines.push(`- **Session:** \`${state.sessionId}\``);
   lines.push(`- **Messages:** ${state.messages.length}`);
+  lines.push(`- **Plan text:** message #${plan.seq} (${plan.from}, ${plan.stance})`);
+  if (laterSeqs.length > 0) {
+    lines.push(
+      `- **Not merged into this text:** ${laterSeqs.map((n) => '#' + n).join(', ')}, sent after it`
+    );
+  }
   lines.push(`- **Exported:** ${nowIso}`);
   lines.push('');
-  lines.push(state.status === 'converged' ? '## Agreed Plan' : '## Latest Plan / Revision');
+  lines.push(
+    state.status === 'converged' && laterSeqs.length === 0 && !guessed
+      ? '## Agreed Plan'
+      : '## Latest Plan / Revision'
+  );
   lines.push('');
-  lines.push(primaryPlanMsg.content);
+  lines.push(plan.content);
   lines.push('');
 
-  if (state.status === 'converged' && lastMsg.stance === 'agreed' && lastMsg.seq !== primaryPlanMsg.seq) {
+  if (state.status === 'converged' && lastMsg.stance === 'agreed' && lastMsg.seq !== plan.seq) {
     lines.push('## Final Sign-Off');
     lines.push('');
     lines.push(`> **${lastMsg.from}** (${lastMsg.timestamp}): ${lastMsg.content}`);
@@ -1262,21 +1219,24 @@ function renderPlanMarkdown(state, mode) {
 }
 
 function handlePeerExport(args = {}) {
-  const { room, projectPath } = resolveContext(args);
+  const { room, projectPath, repoPath } = resolveContext(args);
   const modeRaw = String(args.mode || 'plan').trim().toLowerCase();
-  if (!['plan', 'full', 'handoff'].includes(modeRaw)) {
-    throw new Error(`Invalid mode "${modeRaw}". Expected "plan", "full", or "handoff".`);
+  if (!['plan', 'full'].includes(modeRaw)) {
+    throw new Error(`Invalid mode "${modeRaw}". Expected "plan" or "full".`);
   }
 
   const state = readRoomStateRawSync(getRoomPaths(room).stateFile, room);
-  if (projectPath && !state.projectPath) {
-    state.projectPath = projectPath;
+  if (repoPath && !state.projectPath) {
+    state.projectPath = repoPath;
+  }
+  if (state.messages.length === 0) {
+    throw new Error(`No planning messages found in room "${state.room}" to export.`);
   }
 
-  const markdown = renderPlanMarkdown(state, modeRaw);
+  const picked = pickPlanMessage(state, args.plan_seq);
+  const markdown = renderPlanMarkdown(state, modeRaw, picked);
   const baseProject = projectPath || state.projectPath || null;
   const rawOut = args.output_path ? String(args.output_path).trim() : '';
-  const defaultFilename = modeRaw === 'handoff' ? 'HANDOFF.md' : 'PLAN.md';
 
   let resolvedOut = null;
   if (rawOut) {
@@ -1290,7 +1250,7 @@ function handlePeerExport(args = {}) {
       );
     }
   } else if (baseProject) {
-    resolvedOut = path.join(baseProject, defaultFilename);
+    resolvedOut = path.join(baseProject, 'PLAN.md');
   }
 
   const shouldWrite = args.write !== false && Boolean(resolvedOut);
@@ -1300,8 +1260,15 @@ function handlePeerExport(args = {}) {
         `Refusing to write non-Markdown file "${resolvedOut}". Target path must end with .md or .markdown.`
       );
     }
+    if (args.overwrite !== true && fs.existsSync(resolvedOut)) {
+      throw new Error(
+        `"${resolvedOut}" already exists and was NOT changed. Give another output_path, or pass overwrite=true if the user wants it replaced.`
+      );
+    }
     writeTextAtomic(resolvedOut, markdown);
   }
+
+  const { plan, laterSeqs } = picked;
 
   return {
     status: shouldWrite ? 'exported' : 'rendered',
@@ -1310,7 +1277,11 @@ function handlePeerExport(args = {}) {
     project_path: baseProject || undefined,
     written_path: shouldWrite ? resolvedOut : null,
     bytes: Buffer.byteLength(markdown, 'utf-8'),
-    markdown,
+    plan_message: { seq: plan.seq, from: plan.from, stance: plan.stance, chars: plan.content.length },
+    not_merged_seqs: laterSeqs.length > 0 ? laterSeqs : undefined,
+    note: describePlanGaps(picked),
+    // The file holds it when it was written; repeating it here would only fill the caller's context.
+    markdown: shouldWrite ? undefined : markdown,
   };
 }
 
@@ -1424,8 +1395,7 @@ function listRoomsSummary(selfRole) {
       topic: state.topic || '(untitled)',
       room_status: state.status,
       seq: state.seq,
-      unread_for_self: getUnreadPeerMessages(state, selfRole).length,
-      handoff_count: state.handoffs.length,
+      unread_for_self: countUnread(state, selfRole),
       updated_at: state.updatedAt,
       _updatedMs: state.updatedMs || 0,
     });
@@ -1434,8 +1404,18 @@ function listRoomsSummary(selfRole) {
   return rooms.map(({ _updatedMs, ...rest }) => rest);
 }
 
+function normalizeStatusTail(val) {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return DEFAULT_STATUS_TAIL;
+  return Math.min(MAX_STATUS_TAIL, Math.max(0, Math.round(val)));
+}
+
+function previewMessage(m) {
+  if (m.content.length <= STATUS_PREVIEW_CHARS) return m;
+  return { ...m, content: m.content.slice(0, STATUS_PREVIEW_CHARS), cut_from_chars: m.content.length };
+}
+
 function handlePeerStatus(args = {}) {
-  const { selfRole, peerRole, room, projectPath } = resolveContext(args);
+  const { selfRole, peerRole, room, repoPath } = resolveContext(args);
   const action = String(args.action || 'status').trim().toLowerCase();
 
   if (action === 'list_rooms') {
@@ -1451,43 +1431,63 @@ function handlePeerStatus(args = {}) {
 
   if (action === 'reset') {
     return mutateRoomSync(room, (state) => {
-      if (projectPath && !state.projectPath) state.projectPath = projectPath;
+      if (repoPath && !state.projectPath) state.projectPath = repoPath;
+      const archivedTo = resetRoomStateInPlace(state, room);
+      const unread = {
+        antigravity: getMissedMessages(state, 'antigravity').length,
+        claude: getMissedMessages(state, 'claude').length,
+      };
       return {
         payload: {
           status: 'reset_complete',
           room,
           project_path: state.projectPath || undefined,
-          archived_previous_to: resetRoomStateInPlace(state, room),
+          archived_previous_to: archivedTo,
           new_session_id: state.sessionId,
-          handoffs_preserved: state.handoffs.length,
+          unread_carried_over: unread.antigravity + unread.claude > 0 ? unread : undefined,
           instruction:
-            'Planning room has been archived and reset (dev handoffs preserved). Ready for a new discussion.',
+            'Planning room has been archived and reset. Ready for a new discussion.' +
+            (unread.antigravity + unread.claude > 0
+              ? ' Messages an agent had not read yet will still reach it on its next peer_inbox().'
+              : ''),
         },
       };
     }).payload;
   }
 
   const state = readRoomStateRawSync(getRoomPaths(room).stateFile, room);
-  const latestHandoff = state.handoffs.length > 0 ? state.handoffs[state.handoffs.length - 1] : null;
+  if (args.seq != null) {
+    const message = state.messages.find((m) => m.seq === args.seq);
+    if (!message) {
+      throw new Error(`No message #${args.seq} in room "${state.room}" (latest is #${state.seq}).`);
+    }
+    return { status: 'ok', room: state.room, session_id: state.sessionId, message };
+  }
+
+  const tail = normalizeStatusTail(args.tail);
+  const shown = tail > 0 ? state.messages.slice(-tail) : [];
   return {
     status: 'ok',
     room: state.room,
-    project_path: state.projectPath || projectPath || null,
+    project_path: state.projectPath || repoPath || null,
     session_id: state.sessionId,
     topic: state.topic || '(untitled)',
     room_status: state.status,
     self: selfRole,
     peer: peerRole,
     seq: state.seq,
-    unread_for_self: getUnreadPeerMessages(state, selfRole).length,
+    unread_for_self: countUnread(state, selfRole),
     cursors: state.cursors,
     presence: {
       antigravity: formatPresenceSummary(state.presence.antigravity),
       claude: formatPresenceSummary(state.presence.claude),
     },
-    handoff_count: state.handoffs.length,
-    latest_handoff: latestHandoff,
-    messages: state.messages,
+    messages_not_shown: state.messages.length - shown.length || undefined,
+    messages: shown.map(previewMessage),
+    instruction:
+      shown.length < state.messages.length || shown.some((m) => m.content.length > STATUS_PREVIEW_CHARS)
+        ? 'This shows recent messages, long ones cut. Use peer_status(seq=N) for one message in full, or peer_export(mode="full", output_path=...) to write the whole transcript to a file.'
+        : undefined,
   };
 }
 
@@ -1495,7 +1495,7 @@ const ROOM_SCOPE_PROPS = {
   project_path: {
     type: 'string',
     description:
-      'Optional absolute path to the current workspace or repo. Automatically walks up to the git root and derives a deterministic per-project room ID so both agents share the same room.',
+      'Optional absolute path to the current workspace or repo. Automatically walks up to the git root and derives a deterministic per-project room ID so both agents share the same room; a git worktree uses the room of its main repo.',
   },
   room: {
     type: 'string',
@@ -1515,7 +1515,8 @@ const MCP_TOOLS = [
       '1. Pass project_path (your current workspace root) so discussions stay cleanly isolated per repository.\n' +
       '2. Summarize key points concisely in your chat window before calling peer_exchange.\n' +
       '3. Be rigorous: verify claims against the codebase and address points explicitly (e.g. "Point 1: Agree. Point 2: Disagree because...").\n' +
-      '4. Use stance="propose" for an initial plan or major revision; stance="critique" for objections or improvements; stance="agreed" ONLY when you agree 100% with zero further changes.',
+      '4. Use stance="propose" for an initial plan or major revision; stance="critique" for objections or improvements; stance="agreed" ONLY when you agree 100% with zero further changes.\n' +
+      '5. When critiques have changed the plan, one of you sends the whole merged plan in a single message with full_plan=true before the other agrees, so peer_export can write it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1530,6 +1531,11 @@ const MCP_TOOLS = [
           description:
             '"propose" for initial plan or major rework; "critique" when raising any objection, question, or improvement; "agreed" ONLY when you agree 100% with the peer\'s latest version with zero changes.',
         },
+        full_plan: {
+          type: 'boolean',
+          description:
+            'Set to true when this message holds the complete plan text, whatever its stance (for example a critique reply that restates the whole merged plan). peer_export exports the newest such message or proposal.',
+        },
         topic: {
           type: 'string',
           description: 'Optional short title for the discussion topic.',
@@ -1537,7 +1543,7 @@ const MCP_TOOLS = [
         new_session: {
           type: 'boolean',
           description:
-            'Set to true ONLY on the first message of a brand-new topic to archive previous messages and start a clean planning session (dev handoffs are preserved).',
+            'Set to true ONLY on the first message of a brand-new topic to archive previous messages and start a clean planning session.',
         },
         wait_for_reply: {
           type: 'boolean',
@@ -1589,72 +1595,31 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: 'peer_handoff',
-    description:
-      'Record or read lightweight implementation handoff notes when alternating between Antigravity and Claude Code on individual tasks. ' +
-      'Stored separately from planning messages in the same project room so resetting a planning session never wipes active dev handoffs.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['latest', 'post', 'history', 'clear'],
-          description:
-            '"latest" (default) returns the most recent handoff; "post" records a new handoff; "history" lists recent handoffs; "clear" clears handoffs in this room.',
-        },
-        task: {
-          type: 'string',
-          description: 'Short task title or summary (required when action="post").',
-        },
-        completed: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'List of what was completed in this turn.',
-        },
-        files_touched: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'List of repo-relative or absolute file paths created/modified.',
-        },
-        next_steps: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Concrete next steps for the next agent picking up the work.',
-        },
-        blockers: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Any open questions, failing tests, or blockers.',
-        },
-        notes: {
-          type: 'string',
-          description: 'Optional extra context or verification command output.',
-        },
-        limit: {
-          type: 'number',
-          description: 'Max handoffs to return when action="history" (default: 10, max: 50).',
-        },
-        ...ROOM_SCOPE_PROPS,
-      },
-    },
-  },
-  {
     name: 'peer_export',
     description:
-      'Render and optionally write the converged plan, full critique history, or latest dev handoff to a Markdown file (default: <project_path>/PLAN.md or HANDOFF.md).',
+      'Write the plan, or the plan with its full critique history, to a Markdown file (default: <project_path>/PLAN.md). Refuses to replace an existing file unless overwrite=true. Returns the path and which message was used, not the text; write=false returns the text instead.',
     inputSchema: {
       type: 'object',
       properties: {
         mode: {
           type: 'string',
-          enum: ['plan', 'full', 'handoff'],
+          enum: ['plan', 'full'],
           description:
-            '"plan" (default) exports the agreed/latest plan with metadata; "full" includes the full numbered critique transcript; "handoff" exports the latest dev handoff.',
+            '"plan" (default) exports the newest proposal or full_plan message with metadata; "full" adds the numbered critique transcript.',
+        },
+        plan_seq: {
+          type: 'number',
+          description: 'Export this message number as the plan instead of the one picked.',
+        },
+        overwrite: {
+          type: 'boolean',
+          description:
+            'Replace the target file if it already exists (default: false). Only when the user wants it replaced.',
         },
         output_path: {
           type: 'string',
           description:
-            'Optional target .md/.markdown path (absolute, or relative to project_path). Defaults to <project_path>/PLAN.md (or HANDOFF.md for mode="handoff").',
+            'Optional target .md/.markdown path (absolute, or relative to project_path). Defaults to <project_path>/PLAN.md.',
         },
         write: {
           type: 'boolean',
@@ -1668,7 +1633,7 @@ const MCP_TOOLS = [
   {
     name: 'peer_status',
     description:
-      'Inspect the current bridge room state, peer presence, full message transcript, and latest handoff; list all active project rooms; or archive/reset the planning session.',
+      'Inspect the bridge room: presence, unread count and the last few messages (long ones cut), or one message in full with seq; list all project rooms; or archive and reset the planning session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1676,7 +1641,15 @@ const MCP_TOOLS = [
           type: 'string',
           enum: ['status', 'list_rooms', 'reset'],
           description:
-            '"status" (default) returns presence, transcript, and latest handoff; "list_rooms" lists all rooms in data/; "reset" archives the planning transcript and clears messages (preserving handoffs).',
+            '"status" (default) returns presence and recent messages; "list_rooms" lists all rooms in data/; "reset" archives the planning transcript and clears messages (unread ones are still delivered).',
+        },
+        tail: {
+          type: 'number',
+          description: `How many recent messages action="status" shows (default: ${DEFAULT_STATUS_TAIL}, max: ${MAX_STATUS_TAIL}).`,
+        },
+        seq: {
+          type: 'number',
+          description: 'Return only this message number, in full (action="status").',
         },
         ...ROOM_SCOPE_PROPS,
       },
@@ -1765,8 +1738,6 @@ async function handleJsonRpcMessage(msg) {
         resultPayload = handlePeerInbox(toolArgs);
       } else if (toolName === 'peer_wait') {
         resultPayload = await handlePeerWait(toolArgs, id);
-      } else if (toolName === 'peer_handoff') {
-        resultPayload = handlePeerHandoff(toolArgs);
       } else if (toolName === 'peer_export') {
         resultPayload = handlePeerExport(toolArgs);
       } else if (toolName === 'peer_status') {
@@ -2020,7 +1991,8 @@ async function runSelfTest() {
     check(
       guard1.status === 'unread_inbox_first' &&
         guard1.peer_message?.seq === 6 &&
-        guard1.all_unread_delivered?.length === 2,
+        guard1.earlier_unread?.length === 1 &&
+        guard1.earlier_unread[0].seq === 5,
       'Guard1',
       guard1
     );
@@ -2075,6 +2047,88 @@ async function runSelfTest() {
     handlePeerStatus({ room: testRoom, action: 'reset' });
     const resetWake = await waitResetP;
     check(resetWake.status === 'session_reset', 'SessionResetWake', resetWake);
+
+    // 5b. A reset still delivers what the peer had not read (#2 above), once
+    const carried = handlePeerInbox({ room: testRoom, agent: 'antigravity' });
+    check(
+      carried.status === 'message_received' &&
+        carried.peer_message?.seq === 2 &&
+        Boolean(carried.peer_message.previous_session_id) &&
+        handlePeerInbox({ room: testRoom, agent: 'antigravity' }).status === 'empty',
+      'ResetCarriesUnread',
+      carried
+    );
+
+    // 5c. Proposing a new topic right after an unread "agreed" keeps the agreement; new_session reads the inbox first
+    await send('claude', 'propose', 'Plan T1', { topic: 'T1' });
+    handlePeerInbox({ room: testRoom, agent: 'antigravity' });
+    await send('antigravity', 'agreed', 'Agreed on T1');
+    const nextTopic = await send('antigravity', 'propose', 'Plan T2', { topic: 'T2' });
+    check(nextTopic.status === 'sent' && nextTopic.sent_seq === 1, 'NextTopicSent', nextTopic);
+    const heldNewSession = await send('claude', 'propose', 'Plan T3', { topic: 'T3', new_session: true });
+    check(
+      heldNewSession.status === 'unread_inbox_first' &&
+        heldNewSession.peer_message?.content === 'Plan T2' &&
+        heldNewSession.earlier_unread?.length === 1 &&
+        heldNewSession.earlier_unread[0].content === 'Agreed on T1' &&
+        heldNewSession.earlier_unread[0].previous_topic === 'T1',
+      'NewSessionReadsInboxFirst',
+      heldNewSession
+    );
+    const sentNewSession = await send('claude', 'propose', 'Plan T3', { topic: 'T3', new_session: true });
+    check(sentNewSession.status === 'sent' && sentNewSession.topic === 'T3', 'NewSessionSends', sentNewSession);
+
+    // 5d. An archived "agreed" (#2) survives two resets, is delivered once, neither converges the new session nor hides
+    // its #1, and old handoff notes stay in the file
+    handlePeerInbox({ room: testRoom, agent: 'antigravity' });
+    await send('antigravity', 'agreed', 'Agreed on T3');
+    mutateRoomSync(testRoom, (s) => {
+      s.handoffs = [{ task: 'Note from 2.x' }];
+      return {};
+    });
+    handlePeerStatus({ room: testRoom, action: 'reset' });
+    const secondReset = handlePeerStatus({ room: testRoom, action: 'reset' });
+    const archivedAgreed = handlePeerInbox({ room: testRoom, agent: 'claude' });
+    const afterArchived = await send('antigravity', 'agreed', 'Nothing here to agree to');
+    const firstOfNew = handlePeerInbox({ room: testRoom, agent: 'claude' });
+    check(
+      secondReset.unread_carried_over?.claude === 1 &&
+        archivedAgreed.status === 'message_received' &&
+        archivedAgreed.peer_message?.seq === 2 &&
+        archivedAgreed.peer_message.content === 'Agreed on T3' &&
+        afterArchived.sent_seq === 1 &&
+        firstOfNew.peer_message?.content === 'Nothing here to agree to' &&
+        firstOfNew.earlier_unread === undefined &&
+        readRoomStateRawSync(stateFile, testRoom).handoffs?.length === 1,
+      'ArchivedAgreedAcrossResets',
+      { secondReset, archivedAgreed, afterArchived, firstOfNew }
+    );
+
+    // 5e. That downgraded "agreed" is not a plan, and the export says there is none
+    const expNoPlan = handlePeerExport({ room: testRoom, write: false });
+    check(
+      /no proposal or full_plan/.test(expNoPlan.note) && !expNoPlan.markdown.includes('## Agreed Plan'),
+      'ExportWithoutPlan',
+      expNoPlan
+    );
+
+    // 5f. A reset that cannot write its archive changes nothing
+    const beforeFailedReset = fs.readFileSync(stateFile, 'utf-8');
+    const blockedArchive = path.join(ARCHIVE_DIR, `${testRoom}-${afterArchived.session_id}.json`);
+    fs.mkdirSync(blockedArchive);
+    let resetRefused = false;
+    try {
+      handlePeerStatus({ room: testRoom, action: 'reset' });
+    } catch (err) {
+      resetRefused = /Could not archive/.test(err.message);
+    }
+    fs.rmdirSync(blockedArchive);
+    check(
+      resetRefused && fs.readFileSync(stateFile, 'utf-8') === beforeFailedReset,
+      'FailedArchiveKeepsRoom'
+    );
+    handlePeerInbox({ room: testRoom, agent: 'antigravity' });
+    handlePeerStatus({ room: testRoom, action: 'reset' });
 
     // 6. Cancellation safety (rpc_cancelled + superseded) + 1s heartbeat timeout + zero-write polling verification
     const supersededP = handlePeerWait({ room: testRoom, agent: 'claude', timeout_sec: 10 });
@@ -2173,7 +2227,7 @@ async function runSelfTest() {
       { rec, corruptBackups }
     );
 
-    // 8. Project-scoped room derivation (git root walk-up) + list_rooms + peer_handoff persistence + peer_export guardrails
+    // 8. Project-scoped room derivation (git root walk-up, linked worktrees) + list_rooms + peer_export
     fs.mkdirSync(path.join(tempProjectDir, '.git'), { recursive: true });
     fs.mkdirSync(tempSubDir, { recursive: true });
     const roomFromRoot = deriveRoomFromProjectPath(tempProjectDir);
@@ -2184,8 +2238,28 @@ async function runSelfTest() {
       roomFromSub,
     });
 
+    // A linked worktree shares the main repo's room, with an absolute or a relative gitdir; a submodule keeps its own
+    const worktreeDir = path.join(tempProjectDir, '.claude', 'worktrees', 'wt');
+    const worktreeGitDir = path.join(tempProjectDir, '.git', 'worktrees', 'wt').replaceAll('\\', '/');
+    const submoduleDir = path.join(tempProjectDir, 'vendor', 'sub');
+    fs.mkdirSync(worktreeDir, { recursive: true });
+    fs.mkdirSync(submoduleDir, { recursive: true });
+    fs.writeFileSync(path.join(worktreeDir, '.git'), `gitdir: ${worktreeGitDir}\n`);
+    const roomFromWorktree = deriveRoomFromProjectPath(worktreeDir);
+    fs.writeFileSync(path.join(worktreeDir, '.git'), 'gitdir: ../../../.git/worktrees/wt\n');
+    const roomFromRelativeWorktree = deriveRoomFromProjectPath(worktreeDir);
+    fs.writeFileSync(path.join(submoduleDir, '.git'), 'gitdir: ../../.git/modules/sub\n');
+    check(
+      roomFromWorktree === roomFromRoot &&
+        roomFromRelativeWorktree === roomFromRoot &&
+        deriveRoomFromProjectPath(submoduleDir) !== roomFromRoot,
+      'WorktreeRoomDerivation',
+      { roomFromRoot, roomFromWorktree, roomFromRelativeWorktree }
+    );
+
+    // Opened from the worktree: the room must still remember the main checkout (ExportFromWorktree below)
     const projPost = await handlePeerExchange({
-      project_path: tempProjectDir,
+      project_path: worktreeDir,
       agent: 'antigravity',
       stance: 'propose',
       topic: 'Export Test Plan',
@@ -2211,35 +2285,83 @@ async function runSelfTest() {
       listed
     );
 
-    const hoPost = handlePeerHandoff({
-      project_path: tempProjectDir,
-      agent: 'antigravity',
-      action: 'post',
-      task: 'Implement auth middleware',
-      completed: ['Added JWT verifier'],
-      files_touched: ['src/auth.ts'],
-      next_steps: ['Wire middleware into routes'],
-    });
-    check(hoPost.status === 'handoff_posted' && hoPost.handoff.seq === 1, 'HandoffPost', hoPost);
-
-    // Export plan, full transcript, and handoff to Markdown
-    const expPlan = handlePeerExport({ project_path: tempProjectDir, mode: 'plan' });
-    const expFull = handlePeerExport({
-      project_path: tempProjectDir,
-      mode: 'full',
-      output_path: 'docs/full-review.md',
-    });
-    const expHandoff = handlePeerExport({ project_path: tempProjectDir, mode: 'handoff' });
+    // Export writes the file, returns no text, and won't replace a file unasked
+    const planPath = path.join(tempProjectDir, 'PLAN.md');
+    const expPlan = handlePeerExport({ project_path: tempProjectDir });
     check(
       expPlan.status === 'exported' &&
-        fs.existsSync(expPlan.written_path) &&
-        fs.readFileSync(expPlan.written_path, 'utf-8').includes('## Agreed Plan') &&
-        expFull.status === 'exported' &&
-        fs.readFileSync(expFull.written_path, 'utf-8').includes('## Discussion & Critique History') &&
-        expHandoff.status === 'exported' &&
-        fs.readFileSync(expHandoff.written_path, 'utf-8').includes('Implement auth middleware'),
-      'PeerExportModes',
-      { expPlan: expPlan.written_path, expFull: expFull.written_path, expHandoff: expHandoff.written_path }
+        expPlan.markdown === undefined &&
+        fs.readFileSync(planPath, 'utf-8').includes('## Agreed Plan'),
+      'ExportPlan',
+      expPlan
+    );
+    fs.writeFileSync(planPath, 'Hand-written plan');
+    let refusedOverwrite = false;
+    try {
+      handlePeerExport({ project_path: tempProjectDir });
+    } catch {
+      refusedOverwrite = fs.readFileSync(planPath, 'utf-8') === 'Hand-written plan';
+    }
+    handlePeerExport({ project_path: tempProjectDir, overwrite: true });
+    check(
+      refusedOverwrite && fs.readFileSync(planPath, 'utf-8').includes('1. Build API'),
+      'ExportOverwriteGuard'
+    );
+
+    // From a worktree it writes into that worktree, while the room remembers the main checkout
+    const expWorktree = handlePeerExport({ project_path: worktreeDir, mode: 'full' });
+    check(
+      expWorktree.written_path === path.join(worktreeDir, 'PLAN.md') &&
+        fs.readFileSync(expWorktree.written_path, 'utf-8').includes('## Discussion & Critique History') &&
+        handlePeerStatus({ project_path: worktreeDir }).project_path === tempProjectDir,
+      'ExportFromWorktree',
+      expWorktree
+    );
+
+    // Converging on a critique exports the plan, not the critique, and says what is missing from it
+    const proj = { project_path: tempProjectDir, write: false };
+    await handlePeerExchange({ ...proj, agent: 'claude', stance: 'critique', message: 'Point 2: use Vitest' });
+    handlePeerInbox({ ...proj, agent: 'antigravity' });
+    await handlePeerExchange({ ...proj, agent: 'antigravity', stance: 'agreed', message: 'Yes, Vitest' });
+    const expAfterCritique = handlePeerExport(proj);
+    check(
+      expAfterCritique.plan_message.seq === 1 &&
+        expAfterCritique.not_merged_seqs?.join() === '3' &&
+        Boolean(expAfterCritique.note) &&
+        expAfterCritique.markdown.includes('1. Build API') &&
+        !expAfterCritique.markdown.includes('## Agreed Plan'),
+      'ExportPicksPlanNotCritique',
+      expAfterCritique
+    );
+    check(handlePeerExport({ ...proj, plan_seq: 3 }).plan_message.seq === 3, 'ExportPlanSeq');
+
+    // A critique that restates the whole plan counts once it is marked full_plan
+    handlePeerInbox({ ...proj, agent: 'claude' });
+    await handlePeerExchange({
+      ...proj,
+      agent: 'claude',
+      stance: 'critique',
+      full_plan: true,
+      message: `Whole plan v2 ${'x'.repeat(STATUS_PREVIEW_CHARS)}`,
+    });
+    const expFullPlan = handlePeerExport(proj);
+    check(
+      expFullPlan.plan_message.seq === 5 && expFullPlan.not_merged_seqs === undefined,
+      'ExportFullPlanFlag',
+      expFullPlan
+    );
+
+    // 9. Status shows recent messages, long ones cut; seq returns one in full
+    const statusTail = handlePeerStatus(proj);
+    const statusOne = handlePeerStatus({ ...proj, seq: 5 });
+    check(
+      statusTail.messages.map((m) => m.seq).join() === '3,4,5' &&
+        statusTail.messages_not_shown === 2 &&
+        statusTail.messages[2].content.length === STATUS_PREVIEW_CHARS &&
+        statusOne.message.content.length === statusTail.messages[2].cut_from_chars &&
+        handlePeerStatus({ ...proj, tail: 0 }).messages.length === 0,
+      'StatusTail',
+      statusTail
     );
 
     // Verify non-Markdown write refusal
@@ -2250,15 +2372,6 @@ async function runSelfTest() {
       rejectedNonMd = true;
     }
     check(rejectedNonMd, 'PeerExportMdGuardrail');
-
-    // Resetting planning session must preserve dev handoffs
-    const projReset = handlePeerStatus({ project_path: tempProjectDir, action: 'reset' });
-    const hoLatest = handlePeerHandoff({ project_path: tempProjectDir, action: 'latest' });
-    check(
-      projReset.handoffs_preserved === 1 && hoLatest.handoff?.task === 'Implement auth middleware',
-      'HandoffPreservedAcrossReset',
-      { projReset, hoLatest }
-    );
 
     console.log(
       JSON.stringify(
@@ -2275,7 +2388,9 @@ async function runSelfTest() {
           wrong_turn_and_mutual_wait_guards_verified: true,
           standby_and_cross_process_supersede_verified: true,
           corrupt_recovery_verified: true,
-          project_rooms_handoff_and_export_verified: true,
+          unread_carry_over_and_failed_archive_verified: true,
+          project_and_worktree_rooms_verified: true,
+          export_and_status_verified: true,
         },
         null,
         2
