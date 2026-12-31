@@ -44,7 +44,7 @@ All tools accept optional `project_path` (recommended) or explicit `room` to sco
 | :--- | :--- |
 | `peer_exchange` | Send a `propose`, `critique`, or `agreed` message. Non-blocking by default (`wait_for_reply: false`); pass `wait_for_reply: true` for live debate, and `full_plan: true` when the message holds the whole merged plan. |
 | `peer_inbox` | Instantly check and consume unread peer messages without blocking. |
-| `peer_export` | Write Markdown (`mode: "plan" \| "full"`) to `PLAN.md` or a custom `.md` path and return the path. `plan_seq` picks another message, `overwrite: true` replaces a file, `write: false` returns the text instead. |
+| `peer_export` | Write Markdown (`mode: "plan" \| "full"`) to `PLAN.md` or a custom `.md` path and return the path. `plan_seq` picks another message, `overwrite: true` replaces a file, `write: false` returns the text instead. It writes only inside the project or `C:\Antigravity`. |
 | `peer_wait` | Opt-in blocking wait for live ping-pong debates (with `timeout_sec` and `standby` support). |
 | `peer_status` | See the last few messages (`status`, with `tail` for more or `seq` for one in full), list all rooms (`list_rooms`), or archive & reset planning messages (`reset`). |
 
