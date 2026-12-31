@@ -2,8 +2,10 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
 
 const SERVER_NAME = 'agent-bridge';
 const SERVER_VERSION = '3.0.0';
@@ -17,9 +19,16 @@ const DEFAULT_STATUS_TAIL = 3;
 const MAX_STATUS_TAIL = 50;
 const STATUS_PREVIEW_CHARS = 1200;
 
-const DATA_DIR = process.env.AGENT_BRIDGE_DATA_DIR
-  ? path.resolve(process.env.AGENT_BRIDGE_DATA_DIR)
-  : path.join(__dirname, 'data');
+// peer_export may write here as well as in the caller's project.
+const EXPORT_ROOT = 'C:\\Antigravity';
+
+// The self-test always gets its own scratch directory, so it can never touch real rooms.
+const DATA_DIR =
+  require.main === module && process.argv.includes('--selftest')
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-selftest-'))
+    : process.env.AGENT_BRIDGE_DATA_DIR
+      ? path.resolve(process.env.AGENT_BRIDGE_DATA_DIR)
+      : path.join(__dirname, 'data');
 const ARCHIVE_DIR = path.join(DATA_DIR, 'archive');
 
 let dirsEnsured = false;
@@ -211,6 +220,24 @@ function nextWaitToken() {
   return `${process.pid}:${Date.now()}:${++waitTokenCounter}`;
 }
 
+// A lock's token starts with its holder's pid. An unreadable lock counts as held; one without a pid does not.
+function isLockHolderAlive(lockFile) {
+  let pid;
+  try {
+    pid = parseInt(fs.readFileSync(lockFile, 'utf-8'), 10);
+  } catch (err) {
+    return err.code !== 'ENOENT';
+  }
+  if (!(pid > 0)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code !== 'ESRCH';
+  }
+}
+
+// Only a lock whose holder has exited is taken over. Throws when the lock can't be had within 5 seconds.
 function acquireLockSync(lockFile) {
   ensureDirs();
   const token = `${process.pid}:${++tmpWriteCounter}`;
@@ -222,7 +249,10 @@ function acquireLockSync(lockFile) {
     } catch (err) {
       if (err.code === 'EEXIST' || isTransientFsError(err)) {
         try {
-          if (Date.now() - fs.statSync(lockFile).mtimeMs > LOCK_STALE_MS) {
+          if (
+            Date.now() - fs.statSync(lockFile).mtimeMs > LOCK_STALE_MS &&
+            !isLockHolderAlive(lockFile)
+          ) {
             const staleTmp = `${lockFile}.stale.${process.pid}.${++tmpWriteCounter}`;
             try {
               fs.renameSync(lockFile, staleTmp);
@@ -243,10 +273,9 @@ function acquireLockSync(lockFile) {
       throw err;
     }
   }
-  try {
-    fs.writeFileSync(lockFile, token, { flag: 'w' });
-  } catch {}
-  return token;
+  throw new Error(
+    `Could not lock ${lockFile} within 5 seconds: another process holds it. Nothing was changed; try again. If it keeps failing and no agent-bridge process is running, delete that file.`
+  );
 }
 
 function releaseLockSync(lockFile, token) {
@@ -458,7 +487,9 @@ function readRoomStateRawSync(stateFile, room) {
     parsed.cursors ||= { antigravity: 0, claude: 0 };
     parsed.presence ||= {};
     return parsed;
-  } catch {
+  } catch (err) {
+    // Only really corrupt JSON is archived and reset. A file that is just locked must stay as it is.
+    if (!(err instanceof SyntaxError)) throw err;
     ensureDirs();
     const corruptPath = path.join(ARCHIVE_DIR, `corrupt-${room}-${Date.now()}.json`);
     try {
@@ -1218,6 +1249,11 @@ function renderPlanMarkdown(state, mode, { plan, laterSeqs, guessed }) {
   return lines.join('\n').trimEnd() + '\n';
 }
 
+function isInsideDir(dir, target) {
+  const rel = path.relative(dir, target);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 function handlePeerExport(args = {}) {
   const { room, projectPath, repoPath } = resolveContext(args);
   const modeRaw = String(args.mode || 'plan').trim().toLowerCase();
@@ -1255,6 +1291,11 @@ function handlePeerExport(args = {}) {
 
   const shouldWrite = args.write !== false && Boolean(resolvedOut);
   if (shouldWrite) {
+    if (![baseProject, EXPORT_ROOT].some((dir) => dir && isInsideDir(dir, resolvedOut))) {
+      throw new Error(
+        `Refusing to write "${resolvedOut}": it is outside ${baseProject ? `the project "${baseProject}" and ` : ''}"${EXPORT_ROOT}".`
+      );
+    }
     if (!/\.(md|markdown)$/i.test(resolvedOut)) {
       throw new Error(
         `Refusing to write non-Markdown file "${resolvedOut}". Target path must end with .md or .markdown.`
@@ -1619,7 +1660,7 @@ const MCP_TOOLS = [
         output_path: {
           type: 'string',
           description:
-            'Optional target .md/.markdown path (absolute, or relative to project_path). Defaults to <project_path>/PLAN.md.',
+            `Optional target .md/.markdown path (absolute, or relative to project_path), inside the project or ${EXPORT_ROOT}. Defaults to <project_path>/PLAN.md.`,
         },
         write: {
           type: 'boolean',
@@ -2373,6 +2414,93 @@ async function runSelfTest() {
     }
     check(rejectedNonMd, 'PeerExportMdGuardrail');
 
+    // 10. A lock another live process holds is never taken, however old: we throw and leave it. Once it exits, we take it
+    const errorOf = (fn) => {
+      try {
+        fn();
+      } catch (err) {
+        return err;
+      }
+      return null;
+    };
+    const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const holderExit = new Promise((resolve) => holder.once('exit', resolve));
+    const holderToken = `${holder.pid}:1`;
+    try {
+      fs.writeFileSync(lockFile, holderToken);
+      const longAgo = new Date(Date.now() - 60_000);
+      fs.utimesSync(lockFile, longAgo, longAgo);
+      const startMs = Date.now();
+      const lockErr = errorOf(() => acquireLockSync(lockFile));
+      const waitedMs = Date.now() - startMs;
+      check(
+        /Could not lock/.test(lockErr?.message) &&
+          waitedMs >= 4900 &&
+          fs.readFileSync(lockFile, 'utf-8') === holderToken,
+        'LiveLockKept',
+        { error: lockErr?.message, waitedMs }
+      );
+    } finally {
+      holder.kill();
+      await holderExit;
+    }
+    const takenToken = acquireLockSync(lockFile);
+    check(fs.readFileSync(lockFile, 'utf-8') === takenToken, 'DeadLockTakenOver');
+    releaseLockSync(lockFile, takenToken);
+
+    // 11. A room file that is only briefly unreadable is neither reset nor archived
+    await send('claude', 'propose', 'Must survive a locked file');
+    const roomBefore = fs.readFileSync(stateFile, 'utf-8');
+    const archiveBefore = fs.readdirSync(ARCHIVE_DIR).join();
+    const realReadFileSync = fs.readFileSync;
+    let readErr;
+    let sendErr;
+    fs.readFileSync = (file, ...rest) => {
+      if (file === stateFile) throw Object.assign(new Error('EBUSY: simulated'), { code: 'EBUSY' });
+      return realReadFileSync(file, ...rest);
+    };
+    try {
+      readErr = errorOf(() => readRoomStateRawSync(stateFile, testRoom));
+      sendErr = errorOf(() => mutateRoomSync(testRoom, () => ({})));
+    } finally {
+      fs.readFileSync = realReadFileSync;
+    }
+    check(
+      readErr?.code === 'EBUSY' &&
+        sendErr?.code === 'EBUSY' &&
+        fs.readFileSync(stateFile, 'utf-8') === roomBefore &&
+        fs.readdirSync(ARCHIVE_DIR).join() === archiveBefore &&
+        !fs.existsSync(lockFile),
+      'TransientReadKeepsRoom',
+      { readErr: readErr?.message, sendErr: sendErr?.message }
+    );
+
+    // 12. Export writes only inside the project or EXPORT_ROOT, by the resolved path
+    const outsideDir = `${tempProjectDir}-outside`;
+    for (const output_path of [
+      path.join(outsideDir, 'PLAN.md'),
+      path.join('..', path.basename(outsideDir), 'PLAN.md'),
+      `${tempProjectDir}${path.sep}..${path.sep}${path.basename(outsideDir)}${path.sep}PLAN.md`,
+    ]) {
+      const outsideErr = errorOf(() => handlePeerExport({ project_path: tempProjectDir, output_path }));
+      check(
+        /Refusing to write/.test(outsideErr?.message) && !fs.existsSync(outsideDir),
+        'ExportOutsideRefused',
+        { output_path, error: outsideErr?.message }
+      );
+    }
+    const expInside = handlePeerExport({
+      project_path: tempProjectDir,
+      output_path: path.join(tempSubDir, '..', '..plan.md'),
+    });
+    check(
+      fs.existsSync(expInside.written_path) &&
+        isInsideDir(EXPORT_ROOT, path.join(EXPORT_ROOT, 'reviews', 'plan.md')) &&
+        !isInsideDir(EXPORT_ROOT, `${EXPORT_ROOT}-other${path.sep}plan.md`),
+      'ExportInsideAllowed',
+      expInside
+    );
+
     console.log(
       JSON.stringify(
         {
@@ -2391,6 +2519,9 @@ async function runSelfTest() {
           unread_carry_over_and_failed_archive_verified: true,
           project_and_worktree_rooms_verified: true,
           export_and_status_verified: true,
+          live_lock_kept_verified: true,
+          transient_read_keeps_room_verified: true,
+          export_confinement_verified: true,
         },
         null,
         2
@@ -2419,6 +2550,7 @@ async function runSelfTest() {
           }
         }
       }
+      fs.rmSync(DATA_DIR, { recursive: true, force: true });
     } catch {}
   }
 }
